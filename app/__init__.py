@@ -1,3 +1,3 @@
-"""档案正反卷 TIFF 合卷应用（仅依赖 Python 标准库）。"""
+"""档案 TIFF 处理应用（仅依赖 Python 标准库）。"""
 
-__all__ = ["tiff", "merger", "server"]
+__all__ = ["tiff", "tiffwrite", "codec", "merger", "spread", "server"]

@@ -1,9 +1,14 @@
 #!/usr/bin/env python3
-"""测量服务处理 128 MiB 样例全流程时的峰值 RSS 增量。
+"""测量服务处理大样例全流程时的峰值 RSS 增量（合卷 / 拆页 / 并页）。
 
 流程：启动应用服务 → 采样空闲 RSS → 用 curl 发起真实 multipart 上传 →
 处理期间高频读取 /proc/<pid>/status 的 VmRSS → 输出基线、峰值与增量。
 客户端（curl）是独立进程，其内存不计入服务 RSS。
+
+用法：
+  python tools/measure_rss.py --op merge   --sample-dir /tmp/sample128
+  python tools/measure_rss.py --op split   --sample-dir /tmp/spread128 --left-width 4096
+  python tools/measure_rss.py --op join    --sample-dir /tmp/spread128
 """
 
 from __future__ import annotations
@@ -27,10 +32,32 @@ def read_rss(pid: int) -> int:
     raise RuntimeError("读不到 VmRSS")
 
 
+def run_curl(curl_cmd: list[str], server_pid: int, baseline: int) -> tuple[int, str]:
+    print("发起请求 …")
+    curl = subprocess.Popen(curl_cmd, stdout=subprocess.PIPE, text=True)
+    peak = baseline
+    while curl.poll() is None:
+        peak = max(peak, read_rss(server_pid))
+        time.sleep(0.02)
+    deadline = time.time() + 3  # 收尾阶段再补几秒采样
+    while time.time() < deadline:
+        peak = max(peak, read_rss(server_pid))
+        time.sleep(0.05)
+    out, _ = curl.communicate()
+    if curl.returncode != 0:
+        raise SystemExit(f"curl 失败，退出码 {curl.returncode}\n{out}")
+    return peak, out.strip()
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
+    ap.add_argument("--op", choices=("merge", "split", "join"), default="merge")
     ap.add_argument("--sample-dir", default="/tmp/sample128")
     ap.add_argument("--port", type=int, default=8020)
+    ap.add_argument("--left-width", type=int, default=None,
+                    help="拆页左半页像素宽（缺省读 manifest 的 left_width）")
+    ap.add_argument("--direction", default="left", choices=("left", "right"))
+    ap.add_argument("--compression", type=int, default=1, choices=(1, 32773))
     args = ap.parse_args()
 
     env = dict(os.environ, PORT=str(args.port), HOST="127.0.0.1")
@@ -43,7 +70,6 @@ def main() -> int:
         text=True,
     )
     try:
-        # 等服务起来
         for _ in range(50):
             if server.poll() is not None:
                 print(server.stdout.read())
@@ -51,49 +77,71 @@ def main() -> int:
             try:
                 import urllib.request
 
-                urllib.request.urlopen(f"http://127.0.0.1:{args.port}/healthz", timeout=1)
+                urllib.request.urlopen(
+                    f"http://127.0.0.1:{args.port}/healthz", timeout=1
+                )
                 break
             except OSError:
                 time.sleep(0.1)
 
-        time.sleep(1.0)  # 稳定后再测空闲基线
-        baseline_samples = [read_rss(server.pid) for _ in range(5)]
-        baseline = max(baseline_samples)
+        time.sleep(1.0)
+        baseline = max(read_rss(server.pid) for _ in range(5))
         print(f"空闲 RSS 基线：{baseline / 1024:.2f} MiB（5 次采样最大值）")
 
-        manifest = json.load(
-            open(os.path.join(args.sample_dir, "manifest.json"), encoding="utf-8")
-        )
-        fn = " ".join(map(str, manifest["front"]["paper_numbers"]))
-        bn = " ".join(map(str, manifest["back"]["paper_numbers"]))
-        curl_cmd = [
-            "curl", "-sS", "--max-time", "300",
-            "-F", f"front_file=@{os.path.join(args.sample_dir, 'front.tif')}",
-            "-F", f"back_file=@{os.path.join(args.sample_dir, 'back.tif')}",
-            "-F", f"front_numbers={fn}",
-            "-F", f"back_numbers={bn}",
-            "-o", os.path.join(args.sample_dir, "merged.tif"),
-            "-w", "HTTP %{http_code}，下载 %{size_download} 字节，耗时 %{time_total}s\n",
-            f"http://127.0.0.1:{args.port}/merge",
-        ]
-        print("发起 128 MiB 上传合卷请求 …")
-        curl = subprocess.Popen(curl_cmd, stdout=subprocess.PIPE, text=True)
-        peak = baseline
-        while curl.poll() is None:
-            peak = max(peak, read_rss(server.pid))
-            time.sleep(0.02)
-        # 收尾阶段再补几秒采样
-        deadline = time.time() + 3
-        while time.time() < deadline:
-            peak = max(peak, read_rss(server.pid))
-            time.sleep(0.05)
-        out, _ = curl.communicate()
-        print(out.strip())
-        if curl.returncode != 0:
-            raise SystemExit(f"curl 失败，退出码 {curl.returncode}")
+        if args.op == "merge":
+            manifest = json.load(
+                open(os.path.join(args.sample_dir, "manifest.json"), encoding="utf-8")
+            )
+            fn = " ".join(map(str, manifest["front"]["paper_numbers"]))
+            bn = " ".join(map(str, manifest["back"]["paper_numbers"]))
+            out_file = os.path.join(args.sample_dir, "merged.tif")
+            curl_cmd = [
+                "curl", "-sS", "--max-time", "300",
+                "-F", f"front_file=@{os.path.join(args.sample_dir, 'front.tif')}",
+                "-F", f"back_file=@{os.path.join(args.sample_dir, 'back.tif')}",
+                "-F", f"front_numbers={fn}",
+                "-F", f"back_numbers={bn}",
+                "-o", out_file,
+                "-w", "HTTP %{http_code}，下载 %{size_download} 字节，耗时 %{time_total}s",
+                f"http://127.0.0.1:{args.port}/merge",
+            ]
+        else:
+            manifest = json.load(
+                open(os.path.join(args.sample_dir, "manifest.json"), encoding="utf-8")
+            )
+            in_file = os.path.join(args.sample_dir, "spread.tif")
+            if args.op == "split":
+                left_width = args.left_width or manifest["left_width"]
+                out_file = os.path.join(args.sample_dir, "split.tif")
+                curl_cmd = [
+                    "curl", "-sS", "--max-time", "300",
+                    "-F", f"tiff_file=@{in_file}",
+                    "-F", f"left_width={left_width}",
+                    "-F", f"direction={args.direction}",
+                    "-F", f"compression={args.compression}",
+                    "-o", out_file,
+                    "-w", "HTTP %{http_code}，下载 %{size_download} 字节，耗时 %{time_total}s",
+                    f"http://127.0.0.1:{args.port}/split",
+                ]
+            else:
+                # 并页的输入是拆页成品
+                in_file = os.path.join(args.sample_dir, "split.tif")
+                if not os.path.exists(in_file):
+                    raise SystemExit(f"并页输入 {in_file} 不存在，请先跑 --op split")
+                out_file = os.path.join(args.sample_dir, "joined.tif")
+                curl_cmd = [
+                    "curl", "-sS", "--max-time", "300",
+                    "-F", f"tiff_file=@{in_file}",
+                    "-F", f"direction={args.direction}",
+                    "-F", f"compression={args.compression}",
+                    "-o", out_file,
+                    "-w", "HTTP %{http_code}，下载 %{size_download} 字节，耗时 %{time_total}s",
+                    f"http://127.0.0.1:{args.port}/join",
+                ]
 
-        merged = os.path.join(args.sample_dir, "merged.tif")
-        size = os.path.getsize(merged)
+        peak, summary = run_curl(curl_cmd, server.pid, baseline)
+        print(summary)
+        size = os.path.getsize(out_file)
         delta = peak - baseline
         print(f"处理期峰值 RSS：{peak / 1024:.2f} MiB")
         print(f"峰值 - 空闲基线：{delta} KiB = {delta / 1024:.2f} MiB（预算 32 MiB）")

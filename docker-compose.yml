@@ -6,18 +6,19 @@ services:
     ports:
       - "8000:8000"
     environment:
-      # 两卷 128 MiB 样例加上 multipart 封装仍远低于此限
+      # 128 MiB 跨页卷拆开为双倍页数卷、并页临时落盘均远低于此限
       MAX_UPLOAD_MIB: "384"
       PORT: "8000"
       DEBUG: "0"
     restart: unless-stopped
-    # 应用流式处理，实测 128 MiB 全流程峰值增量约 0.5 MiB；
+    # 应用全程流式处理，实测 128 MiB 拆页/并页峰值增量均小于 1 MiB；
     # 给解释器基线留足空间，硬限制仍远低于传统整文件载入方案
     mem_limit: 128m
     mem_reservation: 64m
     tmpfs:
-      # 上传的临时文件只落临时盘，不进容器可写层，请求结束即清
-      - /tmp:size=512m,mode=1777
+      # 上传与成品临时文件只落临时盘，不进容器可写层，请求结束即清。
+      # 拆页/并页的输入与成品可能各约 128 MiB，需要足够 tmpfs 容量。
+      - /tmp:size=768m,mode=1777
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=3).status == 200 else 1)"]
       interval: 30s
